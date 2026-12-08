@@ -1,0 +1,612 @@
+import SwiftUI
+import Network
+
+// ============================================================
+// OBD2 Grund-App für WLAN-ELM327-Adapter
+// Funktionen: Verbinden, VIN, Fehlercodes lesen/löschen,
+// Live-Daten, Fahrzeugprofile (leer) und Konsole.
+// ============================================================
+
+// MARK: - Fehler
+
+enum ELMError: LocalizedError {
+    case notConnected, closed, invalidPort
+    var errorDescription: String? {
+        switch self {
+        case .notConnected: return "Nicht mit dem Adapter verbunden."
+        case .closed: return "Verbindung zum Adapter wurde beendet oder hat zu lange gedauert."
+        case .invalidPort: return "Ungültiger Port."
+        }
+    }
+}
+
+// MARK: - PID-Definitionen (Live-Daten)
+
+struct PID: Identifiable {
+    let code: String
+    let name: String
+    let unit: String
+    let length: Int
+    let calc: ([UInt8]) -> Double
+    var id: String { code }
+    var byte: UInt8 { UInt8(code, radix: 16) ?? 0 }
+
+    func format(_ d: [UInt8]) -> String {
+        let v = calc(d)
+        return String(format: v.rounded() == v ? "%.0f %@" : "%.1f %@", v, unit)
+    }
+
+    static let all: [PID] = [
+        PID(code: "0C", name: "Motordrehzahl", unit: "U/min", length: 2) { (Double($0[0]) * 256 + Double($0[1])) / 4 },
+        PID(code: "0D", name: "Geschwindigkeit", unit: "km/h", length: 1) { Double($0[0]) },
+        PID(code: "05", name: "Kühlmitteltemperatur", unit: "°C", length: 1) { Double($0[0]) - 40 },
+        PID(code: "04", name: "Motorlast", unit: "%", length: 1) { Double($0[0]) * 100 / 255 },
+        PID(code: "11", name: "Drosselklappe", unit: "%", length: 1) { Double($0[0]) * 100 / 255 },
+        PID(code: "0F", name: "Ansauglufttemperatur", unit: "°C", length: 1) { Double($0[0]) - 40 },
+        PID(code: "5C", name: "Öltemperatur", unit: "°C", length: 1) { Double($0[0]) - 40 },
+        PID(code: "2F", name: "Tankinhalt", unit: "%", length: 1) { Double($0[0]) * 100 / 255 },
+        PID(code: "42", name: "Steuergerätespannung", unit: "V", length: 2) { (Double($0[0]) * 256 + Double($0[1])) / 1000 }
+    ]
+}
+
+// MARK: - ELM327-Client
+
+@MainActor
+final class ELM327Client: ObservableObject {
+    enum State: Equatable {
+        case disconnected, connecting, connected
+        case failed(String)
+    }
+
+    @Published var state: State = .disconnected
+    @Published var adapterInfo = ""
+    @Published var vehicleStatus = ""
+    @Published var vin = ""
+    @Published var dtcs: [String]? = nil
+    @Published var liveValues: [String: String] = [:]
+    @Published var log: [String] = []
+    @Published var working = false
+
+    private var connection: NWConnection?
+    private var locked = false
+    private var isCAN = true
+
+    // MARK: Verbindung
+
+    func connect(host: String, port: UInt16) async {
+        disconnect()
+        state = .connecting
+        guard let p = NWEndpoint.Port(rawValue: port) else {
+            state = .failed(ELMError.invalidPort.localizedDescription)
+            return
+        }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: p, using: .tcp)
+        connection = conn
+
+        // Abbruch nach 10 s, falls der Adapter nicht erreichbar ist
+        let watchdog = Task {
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            if !Task.isCancelled { conn.cancel() }
+        }
+        defer { watchdog.cancel() }
+
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                var done = false
+                conn.stateUpdateHandler = { s in
+                    if done { return }
+                    switch s {
+                    case .ready:
+                        done = true
+                        cont.resume()
+                    case .failed(let e):
+                        done = true
+                        cont.resume(throwing: e)
+                    case .cancelled:
+                        done = true
+                        cont.resume(throwing: ELMError.closed)
+                    default:
+                        break
+                    }
+                }
+                conn.start(queue: .main)
+            }
+            try await initialize()
+            state = .connected
+            await checkVehicle()
+        } catch {
+            fail(error)
+        }
+    }
+
+    func disconnect() {
+        connection?.cancel()
+        connection = nil
+        locked = false
+        state = .disconnected
+        adapterInfo = ""
+        vehicleStatus = ""
+        vin = ""
+        dtcs = nil
+        liveValues = [:]
+    }
+
+    private func fail(_ error: Error) {
+        connection?.cancel()
+        connection = nil
+        locked = false
+        state = .failed(error.localizedDescription)
+    }
+
+    private func initialize() async throws {
+        let r = try await send("ATZ", timeout: 6)
+        adapterInfo = r.last ?? ""
+        for c in ["ATE0", "ATL0", "ATS1", "ATH0", "ATSP0"] {
+            try await send(c)
+        }
+    }
+
+    func checkVehicle() async {
+        do {
+            let r = try await send("0100", timeout: 20)
+            let text = r.joined(separator: " ").uppercased()
+            if text.contains("UNABLE") || text.contains("ERROR") || text.contains("NO DATA") || !text.contains("41 00") {
+                vehicleStatus = "Keine Antwort vom Fahrzeug. Zündung an?"
+            } else {
+                vehicleStatus = "Fahrzeug antwortet"
+                var proto = (try await send("ATDPN")).first ?? ""
+                if proto.hasPrefix("A") { proto.removeFirst() }
+                isCAN = ["6", "7", "8", "9"].contains(String(proto.prefix(1)))
+            }
+        } catch {
+            // Fehler wurde bereits in send() behandelt
+        }
+    }
+
+    // MARK: Low-Level Senden
+
+    private func acquire() async {
+        while locked { try? await Task.sleep(nanoseconds: 50_000_000) }
+        locked = true
+    }
+
+    @discardableResult
+    func send(_ command: String, timeout: TimeInterval = 8) async throws -> [String] {
+        guard let conn = connection else { throw ELMError.notConnected }
+        await acquire()
+        defer { locked = false }
+        appendLog("> \(command)")
+
+        let watchdog = Task {
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            if !Task.isCancelled { conn.cancel() }
+        }
+        defer { watchdog.cancel() }
+
+        do {
+            try await write(conn, command + "\r")
+            let raw = try await readUntilPrompt(conn)
+            let lines = clean(raw)
+            appendLog(lines.joined(separator: " | "))
+            return lines
+        } catch {
+            if connection === conn { fail(error) }
+            throw error
+        }
+    }
+
+    private func write(_ conn: NWConnection, _ text: String) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: text.data(using: .ascii), completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            })
+        }
+    }
+
+    private func readUntilPrompt(_ conn: NWConnection) async throws -> String {
+        var result = ""
+        while !result.contains(">") {
+            let chunk: String = try await withCheckedThrowingContinuation { cont in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 2048) { data, _, _, error in
+                    if let error {
+                        cont.resume(throwing: error)
+                    } else if let data, !data.isEmpty {
+                        cont.resume(returning: String(decoding: data, as: UTF8.self))
+                    } else {
+                        cont.resume(throwing: ELMError.closed)
+                    }
+                }
+            }
+            result += chunk
+        }
+        return result
+    }
+
+    private func clean(_ raw: String) -> [String] {
+        raw.replacingOccurrences(of: ">", with: "")
+            .components(separatedBy: CharacterSet(charactersIn: "\r\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.uppercased().hasPrefix("SEARCHING") }
+    }
+
+    private func appendLog(_ s: String) {
+        log.append(s)
+        if log.count > 200 { log.removeFirst(log.count - 200) }
+    }
+
+    // MARK: Parser
+
+    private func parseBytes(_ line: String) -> [UInt8] {
+        var l = line
+        // CAN-Mehrfachframes: "0: 49 02 01 ..."
+        if l.count >= 2, l[l.index(after: l.startIndex)] == ":" { l.removeFirst(2) }
+        return l.split(separator: " ").compactMap { $0.count == 2 ? UInt8($0, radix: 16) : nil }
+    }
+
+    // MARK: VIN
+
+    func readVIN() async {
+        working = true
+        defer { working = false }
+        do {
+            let lines = try await send("0902", timeout: 10)
+            var data: [UInt8] = []
+            for line in lines {
+                var b = parseBytes(line)
+                if b.count >= 3, b[0] == 0x49, b[1] == 0x02 { b.removeFirst(3) }
+                data += b
+            }
+            let chars = data.filter { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) }
+            let text = String(decoding: chars, as: UTF8.self)
+            vin = text.count >= 17 ? String(text.suffix(17)) : (text.isEmpty ? "Nicht verfügbar" : text)
+        } catch {}
+    }
+
+    // MARK: Fehlercodes
+
+    func readDTCs() async {
+        working = true
+        defer { working = false }
+        do {
+            let lines = try await send("03", timeout: 10)
+            let text = lines.joined(separator: " ").uppercased()
+            if text.contains("NO DATA") { dtcs = []; return }
+            var data: [UInt8] = []
+            for line in lines {
+                var b = parseBytes(line)
+                if let first = b.first, first == 0x43 {
+                    b.removeFirst()
+                    if isCAN, !b.isEmpty { b.removeFirst() } // Anzahl-Byte bei CAN
+                }
+                data += b
+            }
+            var codes: [String] = []
+            var i = 0
+            while i + 1 < data.count {
+                let a = data[i], b = data[i + 1]
+                if a != 0 || b != 0 { codes.append(Self.decodeDTC(a, b)) }
+                i += 2
+            }
+            dtcs = codes
+        } catch {}
+    }
+
+    func clearDTCs() async {
+        working = true
+        defer { working = false }
+        do {
+            let r = try await send("04", timeout: 10)
+            if r.joined().contains("44") { dtcs = [] }
+        } catch {}
+    }
+
+    static func decodeDTC(_ a: UInt8, _ b: UInt8) -> String {
+        let letters = ["P", "C", "B", "U"]
+        let letter = letters[Int(a >> 6)]
+        let d1 = (a >> 4) & 0x3
+        let d2 = a & 0xF
+        return letter + String(d1) + String(format: "%X%02X", d2, b)
+    }
+
+    // MARK: Live-Daten
+
+    func poll(_ pid: PID) async {
+        do {
+            let lines = try await send("01" + pid.code, timeout: 5)
+            for line in lines {
+                let b = parseBytes(line)
+                if let i = b.firstIndex(of: 0x41), i + 1 < b.count, b[i + 1] == pid.byte {
+                    let data = Array(b[(i + 2)...])
+                    if data.count >= pid.length {
+                        liveValues[pid.code] = pid.format(data)
+                        return
+                    }
+                }
+            }
+            liveValues[pid.code] = "nicht verfügbar"
+        } catch {}
+    }
+}
+
+// MARK: - Fahrzeugprofile (Befehlsbibliothek)
+
+struct ProfileCommand: Identifiable {
+    let id = UUID()
+    let title: String
+    let notes: String
+    let source: String      // Quelle, aus der die Befehle belegt sind
+    let frames: [String]    // Befehle, in Reihenfolge
+}
+
+struct VehicleProfile: Identifiable {
+    let id = UUID()
+    let name: String
+    let commands: [ProfileCommand]
+}
+
+enum ProfileLibrary {
+    // Bewusst leer: Befehle werden erst eingetragen, wenn sie
+    // für genau dieses Fahrzeug belegt und getestet sind.
+    static let profiles: [VehicleProfile] = [
+        VehicleProfile(name: "Ford Puma (Mild-Hybrid, 2021)", commands: [])
+    ]
+}
+
+// MARK: - App
+
+@main
+struct OBDApp: App {
+    @StateObject private var client = ELM327Client()
+    var body: some Scene {
+        WindowGroup {
+            ContentView().environmentObject(client)
+        }
+    }
+}
+
+struct ContentView: View {
+    var body: some View {
+        TabView {
+            ConnectView().tabItem { Label("Verbindung", systemImage: "wifi") }
+            DTCView().tabItem { Label("Fehler", systemImage: "exclamationmark.triangle") }
+            LiveView().tabItem { Label("Live", systemImage: "gauge") }
+            VehicleView().tabItem { Label("Fahrzeug", systemImage: "car") }
+        }
+    }
+}
+
+// MARK: - Verbindung
+
+struct ConnectView: View {
+    @EnvironmentObject var client: ELM327Client
+    @AppStorage("host") private var host = "192.168.0.10"
+    @AppStorage("port") private var port = "35000"
+
+    var statusText: String {
+        switch client.state {
+        case .disconnected: return "Nicht verbunden"
+        case .connecting: return "Verbinde …"
+        case .connected: return "Verbunden"
+        case .failed(let m): return "Fehler: \(m)"
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Adapter (WLAN)") {
+                    Text("Verbinde das iPad zuerst in den iPad-Einstellungen mit dem WLAN des Adapters.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    TextField("IP-Adresse", text: $host)
+                        .keyboardType(.numbersAndPunctuation)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    TextField("Port", text: $port).keyboardType(.numberPad)
+                    Button(client.state == .connected ? "Trennen" : "Verbinden") {
+                        if client.state == .connected {
+                            client.disconnect()
+                        } else {
+                            Task { await client.connect(host: host, port: UInt16(port) ?? 35000) }
+                        }
+                    }
+                    .disabled(client.state == .connecting)
+                    Text(statusText)
+                }
+
+                if client.state == .connected {
+                    Section("Adapter und Fahrzeug") {
+                        LabeledContent("Adapter", value: client.adapterInfo)
+                        LabeledContent("Fahrzeug", value: client.vehicleStatus)
+                        Button("Fahrzeug erneut prüfen") { Task { await client.checkVehicle() } }
+                    }
+                    Section("Fahrgestellnummer (VIN)") {
+                        Button("VIN auslesen") { Task { await client.readVIN() } }
+                            .disabled(client.working)
+                        if !client.vin.isEmpty {
+                            Text(client.vin).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Verbindung")
+        }
+    }
+}
+
+// MARK: - Fehlercodes
+
+struct DTCView: View {
+    @EnvironmentObject var client: ELM327Client
+    @State private var confirmClear = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button("Fehlercodes lesen") { Task { await client.readDTCs() } }
+                        .disabled(client.state != .connected || client.working)
+                    Button("Fehlerspeicher löschen", role: .destructive) { confirmClear = true }
+                        .disabled(client.state != .connected || client.working)
+                }
+                if let codes = client.dtcs {
+                    Section("Gespeicherte Fehler") {
+                        if codes.isEmpty {
+                            Text("Keine Fehler gespeichert")
+                        } else {
+                            ForEach(codes, id: \.self) { code in
+                                Text(code).font(.system(.body, design: .monospaced))
+                            }
+                        }
+                    }
+                    Section {
+                        Text("Gelesen werden nur die abgasrelevanten Standard-Codes (Modus 03). Fehler in ABS, Airbag oder Komfortsteuergeräten sieht man damit nicht.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Fehlercodes")
+            .confirmationDialog("Fehlerspeicher wirklich löschen?",
+                                isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("Löschen", role: .destructive) { Task { await client.clearDTCs() } }
+                Button("Abbrechen", role: .cancel) {}
+            } message: {
+                Text("Auch die Bereitschaftscodes werden zurückgesetzt. Vor der Hauptuntersuchung ist das ungünstig.")
+            }
+        }
+    }
+}
+
+// MARK: - Live-Daten
+
+struct LiveView: View {
+    @EnvironmentObject var client: ELM327Client
+    @State private var task: Task<Void, Never>?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button(task == nil ? "Starten" : "Stoppen") { toggle() }
+                        .disabled(client.state != .connected)
+                }
+                Section("Werte") {
+                    ForEach(PID.all) { pid in
+                        LabeledContent(pid.name, value: client.liveValues[pid.code] ?? "–")
+                    }
+                }
+            }
+            .navigationTitle("Live-Daten")
+            .onDisappear { stop() }
+        }
+    }
+
+    private func toggle() {
+        if task != nil { stop(); return }
+        task = Task {
+            while !Task.isCancelled, client.state == .connected {
+                for pid in PID.all {
+                    if Task.isCancelled || client.state != .connected { break }
+                    await client.poll(pid)
+                }
+            }
+            task = nil
+        }
+    }
+
+    private func stop() {
+        task?.cancel()
+        task = nil
+    }
+}
+
+// MARK: - Fahrzeugprofile und Konsole
+
+struct VehicleView: View {
+    @EnvironmentObject var client: ELM327Client
+    @State private var pending: ProfileCommand?
+    @State private var consoleText = ""
+    @State private var pendingConsole: String?
+    @State private var result = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(ProfileLibrary.profiles) { profile in
+                    Section(profile.name) {
+                        if profile.commands.isEmpty {
+                            Text("Noch keine geprüften Befehle eingetragen.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        ForEach(profile.commands) { cmd in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Button(cmd.title) { pending = cmd }
+                                    .disabled(client.state != .connected)
+                                Text(cmd.notes).font(.footnote).foregroundStyle(.secondary)
+                                Text("Quelle: \(cmd.source)").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                Section("Konsole (für Fortgeschrittene)") {
+                    TextField("Befehl, z. B. 0100 oder ATDP", text: $consoleText)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.characters)
+                        .font(.system(.body, design: .monospaced))
+                    Button("Senden") { sendConsole(consoleText) }
+                        .disabled(client.state != .connected || consoleText.isEmpty)
+                    Text("Nur Befehle senden, die für dein Fahrzeug belegt sind. Schreibende Befehle fragen vorher nach.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+
+                Section("Protokoll") {
+                    ForEach(Array(client.log.suffix(40).enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.system(.caption, design: .monospaced))
+                    }
+                }
+            }
+            .navigationTitle("Fahrzeug")
+            .confirmationDialog("Befehl wirklich senden?",
+                                isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+                                titleVisibility: .visible) {
+                Button("Senden", role: .destructive) {
+                    if let cmd = pending { run(cmd.frames) }
+                    pending = nil
+                }
+                Button("Abbrechen", role: .cancel) { pending = nil }
+            } message: {
+                Text(pending?.title ?? "")
+            }
+            .confirmationDialog("Dieser Befehl kann am Fahrzeug etwas verändern. Senden?",
+                                isPresented: Binding(get: { pendingConsole != nil }, set: { if !$0 { pendingConsole = nil } }),
+                                titleVisibility: .visible) {
+                Button("Senden", role: .destructive) {
+                    if let c = pendingConsole { run([c]) }
+                    pendingConsole = nil
+                }
+                Button("Abbrechen", role: .cancel) { pendingConsole = nil }
+            } message: {
+                Text(pendingConsole ?? "")
+            }
+        }
+    }
+
+    private func isReadOnly(_ cmd: String) -> Bool {
+        let c = cmd.uppercased().replacingOccurrences(of: " ", with: "")
+        return c.hasPrefix("AT") || ["01", "02", "03", "07", "09", "0A"].contains(String(c.prefix(2)))
+    }
+
+    private func sendConsole(_ text: String) {
+        let cmd = text.trimmingCharacters(in: .whitespaces)
+        if isReadOnly(cmd) { run([cmd]) } else { pendingConsole = cmd }
+        consoleText = ""
+    }
+
+    private func run(_ frames: [String]) {
+        Task {
+            for f in frames {
+                if (try? await client.send(f, timeout: 10)) == nil { break }
+            }
+        }
+    }
+}
